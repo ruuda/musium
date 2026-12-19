@@ -9,12 +9,12 @@
 //!
 //! This is used for importing listening history.
 
-use crate::string_utils::normalize_words;
-use crate::{MetaIndex, MemoryMetaIndex};
 use crate::build::parse_uuid_52bits;
+use crate::database as db;
 use crate::error::Result;
-use crate::prim::{AlbumId, TrackId};
-use crate::{database as db};
+use crate::prim::{AlbumId, Instant, TrackId};
+use crate::string_utils::normalize_words;
+use crate::{MemoryMetaIndex, MetaIndex};
 
 #[derive(Copy, Clone)]
 enum Match {
@@ -55,10 +55,7 @@ enum Match {
     None,
 }
 
-fn match_listen(
-    index: &MemoryMetaIndex,
-    listen: &db::LastfmListen,
-) -> Match {
+fn match_listen(index: &MemoryMetaIndex, listen: &db::LastfmListen) -> Match {
     let mut album_id = None;
     if !listen.album_mbid.is_empty() {
         album_id = parse_uuid_52bits(&listen.album_mbid).map(AlbumId);
@@ -88,8 +85,12 @@ fn match_listen(
     let mut results = Vec::with_capacity(n_candidates);
 
     for track_id in tracks {
-        let track = index.get_track(track_id).expect("Search result should be in index.");
-        let album = index.get_album(track_id.album_id()).expect("Track album should be in index.");
+        let track = index
+            .get_track(track_id)
+            .expect("Search result should be in index.");
+        let album = index
+            .get_album(track_id.album_id())
+            .expect("Track album should be in index.");
         let track_title = index.get_string(track.title);
         let album_title = index.get_string(album.title);
 
@@ -123,11 +124,10 @@ fn match_listen(
             results.push(Match::SearchNormalized(track_id));
             continue;
         }
-
     }
 
     match results.len() {
-        0 => { /* We'll try the fuzzier search below. */ },
+        0 => { /* We'll try the fuzzier search below. */ }
         1 => return results[0],
         _ => return Match::Ambiguous,
     }
@@ -150,8 +150,12 @@ fn match_listen(
     let n_candidates = tracks.len();
 
     for track_id in tracks {
-        let track = index.get_track(track_id).expect("Search result should be in index.");
-        let album = index.get_album(track_id.album_id()).expect("Track album should be in index.");
+        let track = index
+            .get_track(track_id)
+            .expect("Search result should be in index.");
+        let album = index
+            .get_album(track_id.album_id())
+            .expect("Track album should be in index.");
         let track_title = index.get_string(track.title);
         let album_title = index.get_string(album.title);
 
@@ -226,16 +230,21 @@ fn simplify_normalized_words(words: &mut Vec<String>) {
     // strip off anything after "bonus", which is likely "bonus track" or "bonus
     // edition" or something, at the risk of removing a legitimate occurence of
     // the word "bonus".
-    let end_index = words.iter().enumerate().filter(|(_i, w)| match w.as_ref() {
-        "bonus" => true,
-        "deluxe" => true,
-        "demo" => true,
-        "feat" => true,
-        "featuring" => true,
-        "vol" => true,
-        "volume" => true,
-        _ => false,
-    }).map(|(i, _w)| i).next();
+    let end_index = words
+        .iter()
+        .enumerate()
+        .filter(|(_i, w)| match w.as_ref() {
+            "bonus" => true,
+            "deluxe" => true,
+            "demo" => true,
+            "feat" => true,
+            "featuring" => true,
+            "vol" => true,
+            "volume" => true,
+            _ => false,
+        })
+        .map(|(i, _w)| i)
+        .next();
     if let Some(i) = end_index {
         words.truncate(i);
     }
@@ -251,7 +260,8 @@ fn equals_normalized(x1: &str, x2: &str) -> bool {
 
 pub fn match_listens(
     index: &MemoryMetaIndex,
-    tx: &mut db::Transaction,
+    tx_r: &mut db::Transaction,
+    mut tx_w: db::Transaction,
 ) -> Result<()> {
     let mut misses: u32 = 0;
     let mut ambiguous: u32 = 0;
@@ -262,41 +272,135 @@ pub fn match_listens(
     let mut match_search_fuzzy: u32 = 0;
     let mut search_fail: u32 = 0;
 
-    for listen_opt in db::iter_lastfm_missing_listens(tx)? {
+    for listen_opt in db::iter_lastfm_missing_listens(tx_r)? {
         let listen = listen_opt?;
-        match match_listen(index, &listen) {
-            Match::MbidTitle(..) => match_mbid_title += 1,
-            Match::SearchExact(..) => match_search_exact += 1,
-            Match::SearchAlbumPrefix(..) => match_search_album_prefix += 1,
-            Match::SearchNormalized(..) => match_search_normalized += 1,
-            Match::SearchFuzzy(..) => match_search_fuzzy += 1,
+        let tid = match match_listen(index, &listen) {
+            Match::MbidTitle(tid) => {
+                match_mbid_title += 1;
+                tid
+            }
+            Match::SearchExact(tid) => {
+                match_search_exact += 1;
+                tid
+            }
+            Match::SearchAlbumPrefix(tid) => {
+                match_search_album_prefix += 1;
+                tid
+            }
+            Match::SearchNormalized(tid) => {
+                match_search_normalized += 1;
+                tid
+            }
+            Match::SearchFuzzy(tid) => {
+                match_search_fuzzy += 1;
+                tid
+            }
             Match::Ambiguous => {
                 ambiguous += 1;
                 println!("AMBIGUOUS {listen:?}");
+                continue;
             }
             Match::SearchFail => {
                 search_fail += 1;
                 println!("SEARCH_FAIL {listen:?}");
+                continue;
             }
             Match::None => {
                 misses += 1;
                 println!("MISS {listen:?}");
+                continue;
             }
-        }
+        };
+
+        let track = index.get_track(tid).expect("Track was matched.");
+        let aid = tid.album_id();
+        let album = index.get_album(aid).expect("Album was matched.");
+        let artists = index.get_album_artists(album.artist_ids);
+        let album_artist = index.get_string(album.artist);
+
+        let t0 = Instant { posix_seconds_utc: listen.started_at };
+        let t1 = Instant { posix_seconds_utc: listen.started_at + track.duration_seconds as i64 };
+
+        let imported = db::ListenImported {
+            started_at: &t0.format_iso8601(),
+            completed_at: &t1.format_iso8601(),
+            track_id: tid.0 as i64,
+            album_id: aid.0 as i64,
+            album_artist_id: artists[0].0 as i64,
+            track_title: &listen.title,
+            track_artist: &listen.track_artist,
+            album_title: &listen.album,
+            album_artist: &album_artist,
+            duration_seconds: track.duration_seconds as i64,
+            track_number: tid.track_number() as i64,
+            disc_number: tid.disc_number() as i64,
+        };
+        db::insert_listen_imported(&mut tx_w, imported)?;
     }
 
-    let matched = match_mbid_title + match_search_exact + match_search_album_prefix + match_search_normalized + match_search_fuzzy;
+    tx_w.commit()?;
+
+    let matched = match_mbid_title
+        + match_search_exact
+        + match_search_album_prefix
+        + match_search_normalized
+        + match_search_fuzzy;
     let total = matched + misses + ambiguous + search_fail;
 
-    println!("Matched {} of {} ({:.1}%).", matched, total, (matched as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) SearchExact", match_search_exact, total, (match_search_exact as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) MbidTitle", match_mbid_title, total, (match_mbid_title as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) SearchAlbumPrefix", match_search_album_prefix, total, (match_search_album_prefix as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) SearchNormalized", match_search_normalized, total, (match_search_normalized as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) SearchFuzzy", match_search_fuzzy, total, (match_search_fuzzy as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) SearchFail", search_fail, total, (search_fail as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) Ambiguous", ambiguous, total, (ambiguous as f32 * 100.0) / total as f32);
-    println!(" - {:6} of {:6} ({:4.1}%) Miss", misses, total, (misses as f32 * 100.0) / total as f32);
+    println!(
+        "Matched {} of {} ({:.1}%).",
+        matched,
+        total,
+        (matched as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) SearchExact",
+        match_search_exact,
+        total,
+        (match_search_exact as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) MbidTitle",
+        match_mbid_title,
+        total,
+        (match_mbid_title as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) SearchAlbumPrefix",
+        match_search_album_prefix,
+        total,
+        (match_search_album_prefix as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) SearchNormalized",
+        match_search_normalized,
+        total,
+        (match_search_normalized as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) SearchFuzzy",
+        match_search_fuzzy,
+        total,
+        (match_search_fuzzy as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) SearchFail",
+        search_fail,
+        total,
+        (search_fail as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) Ambiguous",
+        ambiguous,
+        total,
+        (ambiguous as f32 * 100.0) / total as f32
+    );
+    println!(
+        " - {:6} of {:6} ({:4.1}%) Miss",
+        misses,
+        total,
+        (misses as f32 * 100.0) / total as f32
+    );
 
     Ok(())
 }

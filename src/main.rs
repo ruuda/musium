@@ -332,12 +332,20 @@ fn main() -> Result<()> {
             match_listens(&index, &mut db.begin()?)
         }
         "match2" => {
-            let conn = database_utils::connect_read_write(&config.db_path)?;
-            let mut db = database::Connection::new(&conn);
-            let mut tx = db.begin()?;
-            let index = make_index(&mut tx)?;
-            tx.commit()?;
-            musium::matcher::match_listens(&index, &mut db.begin()?)
+            let conn_r = database_utils::connect_readonly(&config.db_path)?;
+            let conn_w = database_utils::connect_read_write(&config.db_path)?;
+            let mut db_r = database::Connection::new(&conn_r);
+            let mut db_w = database::Connection::new(&conn_w);
+            let mut tx_r = db_r.begin()?;
+            let index = make_index(&mut tx_r)?;
+            tx_r.commit()?;
+            musium::matcher::match_listens(
+                &index,
+                &mut db_r.begin()?,
+                db_w.begin()?,
+            )?;
+            conn_w.execute("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
         }
         _ => {
             print_usage();

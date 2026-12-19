@@ -401,3 +401,44 @@ where
   )
 order by
   started_at desc;
+
+-- @query insert_listen_imported(listen: ListenImported) ->1 i64
+insert into
+  listens
+  ( started_at
+  , completed_at
+  , file_id
+  , queue_id
+  , track_id
+  , album_id
+  , album_artist_id
+  , track_title
+  , track_artist
+  , album_title
+  , album_artist
+  , duration_seconds
+  , track_number
+  , disc_number
+  , source
+  , scrobbled_at
+  )
+values
+  ( :started_at       -- :str
+  , :completed_at     -- :str
+  , null
+  , null
+  , :track_id         -- :i64
+  , :album_id         -- :i64
+  , :album_artist_id  -- :i64
+  , :track_title      -- :str
+  , :track_artist     -- :str
+  , :album_title      -- :str
+  , :album_artist     -- :str
+  , :duration_seconds -- :i64
+  , :track_number     -- :i64
+  , :disc_number      -- :i64
+  , 'lastfm'
+  , :completed_at     -- :str
+  )
+returning
+  id;
